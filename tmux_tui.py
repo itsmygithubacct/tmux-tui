@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,14 @@ class TmuxCLI:
 
     def __init__(self, command: Sequence[str]):
         self.command = list(command)
+        self.socket = ""
+        self.server: dict[str, Any] = {
+            "label": "default",
+            "socket": "",
+            "read_only": False,
+            "attach": "",
+            "default": True,
+        }
         self._poll_extensions_supported: bool | None = None
 
     @classmethod
@@ -137,16 +146,51 @@ class TmuxCLI:
             exit_code=proc.returncode or 1,
         )
 
+    def _argv(self, *args: str, with_socket: bool = True) -> list[str]:
+        command = list(self.command)
+        if with_socket and self.socket:
+            command.extend(("--socket", self.socket))
+        command.extend(args)
+        return command
+
     def json(self, *args: str, timeout: float = 8.0) -> Any:
         env = dict(os.environ)
         env["NO_COLOR"] = "1"
         try:
             proc = subprocess.run(
-                [*self.command, "--json", *args],
+                self._argv("--json", *args),
                 capture_output=True,
                 text=True,
                 errors="replace",
                 timeout=timeout,
+                env=env,
+            )
+        except FileNotFoundError as error:
+            raise BackendError(f"could not run tmux-cli: {error}", code="ENOCLI") from error
+        except subprocess.TimeoutExpired as error:
+            raise BackendError("tmux-cli did not respond", code="ETIMEDOUT", exit_code=5) from error
+        if proc.returncode:
+            raise self._decode_error(proc)
+        try:
+            envelope = json.loads(proc.stdout)
+        except (TypeError, ValueError) as error:
+            raise BackendError("tmux-cli returned invalid JSON", code="EPROTOCOL") from error
+        if not isinstance(envelope, dict) or envelope.get("ok") is not True:
+            raise BackendError("tmux-cli returned an invalid success envelope", code="EPROTOCOL")
+        return envelope.get("data")
+
+    def servers(self) -> Any:
+        """List every server. The selected socket must not hide the others."""
+        env = dict(os.environ)
+        env["NO_COLOR"] = "1"
+        env.pop("TB_SOCKET", None)
+        try:
+            proc = subprocess.run(
+                self._argv("--json", "servers", with_socket=False),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=8.0,
                 env=env,
             )
         except FileNotFoundError as error:
@@ -212,11 +256,25 @@ class TmuxCLI:
         self.json("type", "--", target, text)
 
     def attach(self, target: str) -> int:
-        """Attach in a child so detaching returns to the manager."""
+        """Attach in a child so detaching returns to the manager.
+
+        A Kilix session uses ``kilix attach`` so that server's config applies.
+        A handoff uses the attach command stored with its registry entry.
+        """
+        session = target.split(":", 1)[0]
+        label = str(self.server.get("label") or "")
+        command: list[str]
+        if label == "Kilix sessions" and session.startswith("kilix-"):
+            command = ["kilix", "attach", session[len("kilix-"):]]
+        else:
+            recorded = str(self.server.get("attach") or "")
+            parts = shlex.split(recorded) if recorded else []
+            if session and session in parts:
+                command = parts
+            else:
+                command = self._argv("attach", "--", target)
         try:
-            return subprocess.run(
-                [*self.command, "attach", "--", target],
-            ).returncode
+            return subprocess.run(command).returncode
         except FileNotFoundError as error:
             raise BackendError(f"could not run tmux-cli: {error}", code="ENOCLI") from error
 
@@ -372,6 +430,8 @@ class TmuxManager:
         self.preview_target = ""
         self.host = ""
         self.server_running = False
+        self.servers: list[dict[str, Any]] = []
+        self.server_index = 0
         self.message = "Loading tmux sessions…"
         self.message_kind = "normal"
         self.message_until = 0.0
@@ -488,6 +548,52 @@ class TmuxManager:
         self.message = message
         self.message_kind = kind
         self.message_until = time.monotonic() + seconds
+
+    def load_servers(self) -> None:
+        try:
+            data = self.backend.servers()
+        except BackendError as error:
+            self.set_message(error.message, "error", 6.0)
+            data = None
+        found: list[dict[str, Any]] = []
+        if isinstance(data, dict) and isinstance(data.get("servers"), list):
+            found = [item for item in data["servers"] if isinstance(item, dict)]
+        if not found:
+            found = [{
+                "label": "default",
+                "socket": "",
+                "read_only": False,
+                "attach": "",
+                "default": True,
+            }]
+        self.servers = found
+        self.server_index = min(self.server_index, len(found) - 1)
+        self.apply_server()
+
+    def apply_server(self) -> None:
+        server = self.servers[self.server_index]
+        self.backend.server = server
+        self.backend.socket = "" if server.get("default") else str(server.get("socket") or "")
+
+    def cycle_server(self, step: int) -> None:
+        if not self.servers:
+            self.load_servers()
+        if len(self.servers) < 2:
+            self.set_message("Only one tmux server is listed", "warn")
+            return
+        self.server_index = (self.server_index + step) % len(self.servers)
+        self.apply_server()
+        self.session_index = 0
+        self.list_top = 0
+        self.force_refresh = True
+        label = str(self.backend.server.get("label") or "default")
+        self.set_message(f"Server: {label}", "good")
+
+    def writable(self) -> bool:
+        if self.backend.server.get("read_only"):
+            self.set_message("This server is read-only.", "warn")
+            return False
+        return True
 
     def refresh(self) -> None:
         # Explicit post-action/startup selection must win over the session
@@ -652,7 +758,8 @@ class TmuxManager:
         self.fill(0, 0, width, " ", self.palette.header)
         self.add(0, 2, "Tmux Manager", width - 4, self.palette.header)
         server = "online" if self.server_running else "idle"
-        summary = f"{self.host or 'local'} · tmux {server}"
+        label = str(self.backend.server.get("label") or "default")
+        summary = f"{label} · tmux {server}"
         summary_width = display_width(summary)
         self.add(
             0,
@@ -680,7 +787,7 @@ class TmuxManager:
         self._draw_detail(top, right_x, content_h, right_w)
 
         self.hline(height - 2, 0, width)
-        keys = "Enter attach  n new  e rename  d kill  s send  / filter  ? help  q quit"
+        keys = "Enter attach  n new  e rename  d kill  s send  [ ] server  ? help  q quit"
         self.add(height - 1, 1, keys, width - 2, self.palette.dim)
         message_attr = getattr(self.palette, self.message_kind, self.palette.normal)
         self.add(height - 2, 2, clip(self.message, width - 4), width - 4, message_attr)
@@ -912,6 +1019,7 @@ class TmuxManager:
             ("  /             filter sessions and pane details", self.palette.normal),
             ("  r             refresh now", self.palette.normal),
             ("  p             toggle the live preview", self.palette.normal),
+            ("  [ ]           switch tmux server", self.palette.normal),
             ("  q             quit", self.palette.normal),
             ("", self.palette.normal),
             ("Every operation above is performed through tmux-cli (`tb`).", self.palette.dim),
@@ -1091,13 +1199,21 @@ class TmuxManager:
         elif key in ("\n", "\r", curses.KEY_ENTER, "o", "O"):
             self.attach()
         elif key in ("n", "N"):
-            self.create_session()
+            if self.writable():
+                self.create_session()
         elif key in ("e", "E"):
-            self.rename_session()
+            if self.writable():
+                self.rename_session()
         elif key in ("d", "D", curses.KEY_DC):
-            self.kill_session()
+            if self.writable():
+                self.kill_session()
         elif key in ("s", "S"):
-            self.send_line()
+            if self.writable():
+                self.send_line()
+        elif key == "]":
+            self.cycle_server(1)
+        elif key == "[":
+            self.cycle_server(-1)
         elif key == "/":
             self.edit_filter()
         elif key in ("r", "R", "\x0c"):
@@ -1125,6 +1241,7 @@ class TmuxManager:
 
     def run(self) -> int:
         self.setup()
+        self.load_servers()
         while True:
             now = time.monotonic()
             if self.force_refresh or now - self.last_refresh >= self.refresh_interval:
