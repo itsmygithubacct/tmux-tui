@@ -11,7 +11,7 @@ Rules-Requires-Root: no
 
 Package: tmux-tui
 Architecture: all
-Depends: python3, tmux, tmux-cli (>= 0.7.9.9+packaging1), ${misc:Depends}
+Depends: python3, tmux, tmux-cli (>= 0.7.9.10+packaging1), ${misc:Depends}
 Description: terminal UI for tmux sessions
  tmux-tui is a curses interface for tmux sessions. It talks to tmux through
  the tb command from tmux-cli.

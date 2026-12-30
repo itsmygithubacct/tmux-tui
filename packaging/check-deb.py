@@ -21,7 +21,7 @@ def main() -> None:
         check=True, capture_output=True, text=True).stdout
     if "Package: tmux-tui\n" not in fields:
         fail(f"unexpected package fields:\n{fields}")
-    if "Version: 0.2.0+packaging2\n" not in fields:
+    if "Version: 0.2.0+packaging3\n" not in fields:
         fail(f"unexpected version:\n{fields}")
     if "Architecture: all\n" not in fields:
         fail(f"unexpected architecture:\n{fields}")
