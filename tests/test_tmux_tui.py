@@ -230,7 +230,7 @@ class BackendTests(unittest.TestCase):
 
 class DiscoveryTests(unittest.TestCase):
     def test_explicit_python_entrypoint(self):
-        command = tmux_tui.discover_tb(str(ROOT.parent / "tmux-cli" / "tb.py"))
+        command = tmux_tui.discover_tb(str(ROOT / "tmux-cli" / "tb.py"))
         self.assertEqual(command[0], sys.executable)
         self.assertTrue(command[1].endswith("/tmux-cli/tb.py"))
 

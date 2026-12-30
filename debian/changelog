@@ -1,3 +1,9 @@
+tmux-tui (0.2.0+packaging2) UNRELEASED; urgency=medium
+
+  * Use tmux-cli 0.7.9.9, which makes tb wait reliable.
+
+ -- itsmygithubacct <itsmygithubacct@users.noreply.github.com>  Wed, 30 Dec 2026 00:08:32 -0800
+
 tmux-tui (0.2.0+packaging1+servers1) UNRELEASED; urgency=medium
 
   * Package support for registered per-user tmux servers.

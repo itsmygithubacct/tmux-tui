@@ -83,7 +83,7 @@ class InstallTests(unittest.TestCase):
 
             make(prefix, "uninstall")
             self.assertTrue(manager.is_symlink())
-            self.assertEqual(manager.resolve(), other)
+            self.assertEqual(manager.readlink(), other)
 
     def test_install_refuses_a_symlinked_bin_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
