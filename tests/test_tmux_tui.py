@@ -410,5 +410,151 @@ class ManagerStateTests(unittest.TestCase):
         backend.capture.assert_not_called()
 
 
+class ServerSwitchTests(unittest.TestCase):
+    def completed(self, *, stdout="", stderr="", returncode=0):
+        return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    def backend(self):
+        return tmux_tui.TmuxCLI(["python3", "/opt/tmux-cli/tb.py"])
+
+    @mock.patch.object(tmux_tui.subprocess, "run")
+    def test_selected_socket_is_passed_to_tb(self, run):
+        backend = self.backend()
+        backend.socket = "/tmp/alpha.sock"
+        run.return_value = self.completed(
+            stdout=json.dumps({"ok": True, "data": {"sessions": [], "panes": []}})
+        )
+        backend.snapshot()
+        argv = run.call_args.args[0]
+        self.assertEqual(
+            argv[:5],
+            [
+                "python3", "/opt/tmux-cli/tb.py",
+                "--socket", "/tmp/alpha.sock", "--json",
+            ],
+        )
+
+    @mock.patch.object(tmux_tui.subprocess, "run")
+    def test_server_list_ignores_the_selected_socket(self, run):
+        backend = self.backend()
+        backend.socket = "/tmp/alpha.sock"
+        run.return_value = self.completed(
+            stdout=json.dumps({"ok": True, "data": {"servers": []}}) + "\n"
+        )
+        with mock.patch.dict(tmux_tui.os.environ, {"TB_SOCKET": "/tmp/hidden.sock"}):
+            self.assertEqual(backend.servers(), {"servers": []})
+            self.assertEqual(tmux_tui.os.environ["TB_SOCKET"], "/tmp/hidden.sock")
+        argv = run.call_args.args[0]
+        self.assertNotIn("--socket", argv)
+        self.assertEqual(argv[-2:], ["--json", "servers"])
+        self.assertNotIn("TB_SOCKET", run.call_args.kwargs["env"])
+
+    @mock.patch.object(tmux_tui.subprocess, "run")
+    def test_kilix_session_attaches_through_kilix(self, run):
+        backend = self.backend()
+        backend.socket = "/tmp/kilix.sock"
+        backend.server = {
+            "label": "Kilix sessions",
+            "socket": "/tmp/kilix.sock",
+            "default": False,
+            "read_only": False,
+            "attach": "",
+        }
+        run.return_value = self.completed(returncode=0)
+        self.assertEqual(backend.attach("kilix-work:0.0"), 0)
+        run.assert_called_once_with(["kilix", "attach", "work"])
+
+    @mock.patch.object(tmux_tui.subprocess, "run")
+    def test_handoff_uses_the_recorded_attach_command(self, run):
+        backend = self.backend()
+        backend.server = {
+            "label": "codex fixture",
+            "socket": "/tmp/handoff.sock",
+            "default": False,
+            "read_only": False,
+            "attach": "tmux -S /tmp/handoff.sock attach-session -t codex-fixture",
+        }
+        run.return_value = self.completed(returncode=0)
+        self.assertEqual(backend.attach("codex-fixture:1.0"), 0)
+        run.assert_called_once_with([
+            "tmux", "-S", "/tmp/handoff.sock", "attach-session", "-t", "codex-fixture",
+        ])
+
+    @mock.patch.object(tmux_tui.subprocess, "run")
+    def test_other_server_attaches_through_tb_with_its_socket(self, run):
+        backend = self.backend()
+        backend.socket = "/tmp/alpha.sock"
+        backend.server = {
+            "label": "one",
+            "socket": "/tmp/alpha.sock",
+            "default": False,
+            "read_only": False,
+            "attach": "",
+        }
+        run.return_value = self.completed(returncode=0)
+        backend.attach("alpha:0.0")
+        run.assert_called_once_with([
+            "python3", "/opt/tmux-cli/tb.py",
+            "--socket", "/tmp/alpha.sock", "attach", "--", "alpha:0.0",
+        ])
+
+    def test_switch_resets_the_list_and_omits_the_default_socket(self):
+        backend = self.backend()
+        manager = tmux_tui.TmuxManager(mock.Mock(), backend, preview_enabled=False)
+        manager.servers = [
+            {
+                "label": "default", "socket": "/tmp/tmux-default",
+                "default": True, "read_only": False, "attach": "",
+            },
+            {
+                "label": "Kilix sessions", "socket": "/tmp/kilix.sock",
+                "default": False, "read_only": False, "attach": "",
+            },
+        ]
+        manager.session_index = 3
+        manager.list_top = 2
+        manager.cycle_server(1)
+        self.assertEqual(backend.socket, "/tmp/kilix.sock")
+        self.assertEqual(backend.server["label"], "Kilix sessions")
+        self.assertEqual(manager.session_index, 0)
+        self.assertEqual(manager.list_top, 0)
+        self.assertTrue(manager.force_refresh)
+        manager.cycle_server(1)
+        self.assertEqual(backend.socket, "")
+        self.assertEqual(backend.server["label"], "default")
+
+    def test_one_server_does_not_switch(self):
+        backend = self.backend()
+        manager = tmux_tui.TmuxManager(mock.Mock(), backend, preview_enabled=False)
+        manager.servers = [{
+            "label": "default", "socket": "", "default": True,
+            "read_only": False, "attach": "",
+        }]
+        manager.apply_server()
+        manager.cycle_server(1)
+        self.assertEqual(manager.message, "Only one tmux server is listed")
+        self.assertEqual(backend.socket, "")
+
+    def test_read_only_blocks_changes(self):
+        backend = self.backend()
+        backend.server["read_only"] = True
+        manager = tmux_tui.TmuxManager(mock.Mock(), backend, preview_enabled=False)
+        self.assertFalse(manager.writable())
+        self.assertEqual(manager.message, "This server is read-only.")
+
+    def test_failed_server_list_keeps_a_default_entry(self):
+        backend = self.backend()
+        manager = tmux_tui.TmuxManager(mock.Mock(), backend, preview_enabled=False)
+
+        def boom():
+            raise tmux_tui.BackendError("could not run tmux-cli")
+
+        backend.servers = boom
+        manager.load_servers()
+        self.assertEqual(manager.servers[0]["label"], "default")
+        self.assertEqual(backend.socket, "")
+        self.assertEqual(manager.message, "could not run tmux-cli")
+
+
 if __name__ == "__main__":
     unittest.main()
